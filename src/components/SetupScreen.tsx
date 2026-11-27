@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { Play, Sparkles, AlertCircle, Star, RotateCcw } from 'lucide-react';
+import React, { useState } from 'react';
+import { Play, Star, RotateCcw, UserPlus } from 'lucide-react';
 import { audioHaptics } from '../utils/audioHaptics';
 import { Match } from '../types';
 
 interface SetupScreenProps {
   players: string[];
   previousMatch?: Match | null;
+  onAddPlayerToSquad?: (name: string) => void;
   onStartMatch: (config: {
     overs: number;
     maxBowl: number;
@@ -22,7 +23,8 @@ interface SetupScreenProps {
 
 export const SetupScreen: React.FC<SetupScreenProps> = ({ 
   players, 
-  previousMatch, 
+  previousMatch,
+  onAddPlayerToSquad,
   onStartMatch 
 }) => {
   const [overs, setOvers] = useState<number>(6);
@@ -38,6 +40,8 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
 
   const [tossWinner, setTossWinner] = useState<'A' | 'B'>('A');
   const [tossDecision, setTossDecision] = useState<'bat' | 'bowl'>('bat');
+  const [newPlayerInput, setNewPlayerInput] = useState<string>('');
+  const [addPlayerNote, setAddPlayerNote] = useState<string | null>(null);
 
   const commons = [...selectedA].filter(p => selectedB.has(p));
   const commonPlayer = commons.length === 1 ? commons[0] : null;
@@ -76,6 +80,34 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
 
     if (team === 'A') setSelectedA(currentSet);
     else setSelectedB(currentSet);
+  };
+
+  const handleQuickAddPlayer = () => {
+    const clean = newPlayerInput.trim();
+    if (!clean) return;
+
+    const existing = players.find(p => p.trim().toLowerCase() === clean.toLowerCase());
+    const resolvedName = existing || clean;
+
+    audioHaptics.tapFeedback();
+    if (!existing && onAddPlayerToSquad) {
+      onAddPlayerToSquad(clean);
+    }
+
+    // Automatically select the added player into the currently viewed team if not in the other team
+    if (activeTeamTab === 'A' && !selectedB.has(resolvedName)) {
+      setSelectedA(prev => new Set([...prev, resolvedName]));
+    } else if (activeTeamTab === 'B' && !selectedA.has(resolvedName)) {
+      setSelectedB(prev => new Set([...prev, resolvedName]));
+    }
+
+    setNewPlayerInput('');
+    setAddPlayerNote(
+      existing
+        ? `"${resolvedName}" is already in squad.`
+        : `Saved "${clean}" to squad for future matches.`
+    );
+    setTimeout(() => setAddPlayerNote(null), 2500);
   };
 
   const handleStart = (e: React.FormEvent) => {
@@ -263,6 +295,38 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
               );
             })}
           </div>
+
+          {onAddPlayerToSquad && (
+            <div className="pt-2 border-t border-emerald-900/50 space-y-1.5">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={newPlayerInput}
+                  onChange={e => setNewPlayerInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleQuickAddPlayer();
+                    }
+                  }}
+                  placeholder="Add new player to squad..."
+                  maxLength={30}
+                  className="flex-1 px-3 py-2 rounded-xl bg-[#143427] border border-emerald-800 text-emerald-100 text-xs font-semibold focus:outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="button"
+                  onClick={handleQuickAddPlayer}
+                  className="px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold flex items-center gap-1"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Add</span>
+                </button>
+              </div>
+              {addPlayerNote && (
+                <p className="text-[11px] font-semibold text-emerald-300">{addPlayerNote}</p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Toss Simulator */}

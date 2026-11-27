@@ -2,7 +2,7 @@
  * CricVault - Main Application Root
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { 
   Match, 
@@ -19,6 +19,7 @@ import { calculateAwards, oversStr, recalculateInningsStats } from './utils/cric
 import { audioHaptics } from './utils/audioHaptics';
 import { voiceScoring } from './utils/voiceRecognition';
 import { resolvePlayoffMatchups, calculatePointsTable } from './utils/tournamentEngine';
+import { loadActiveMatch, saveActiveMatch, removeActiveMatch } from './utils/activeMatchStorage';
 import { 
   subscribeToAuthChanges, 
   subscribeToActiveLiveMatch, 
@@ -32,7 +33,10 @@ import {
   saveTournamentToCloud, 
   deleteTournamentFromCloud,
   subscribeToTournaments, 
-  seedAndSyncAllData
+  seedAndSyncAllData,
+  saveSquadPlayersToCloud,
+  fetchSquadPlayersFromCloud,
+  subscribeToSquadPlayers
 } from './services/firebase';
 
 // UI Components
@@ -60,6 +64,8 @@ import { RetireBatsmanModal } from './components/RetireBatsmanModal';
 import { AddPlayerMidMatchModal } from './components/AddPlayerMidMatchModal';
 import { NewMatchModal } from './components/NewMatchModal';
 
+const ACTIVE_MATCH_LEGACY_KEY = 'cricvault_active_match';
+
 function safeStorageGet<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
@@ -84,9 +90,10 @@ export default function App() {
     return safeStorageGet<string[]>('cricvault_players', DEFAULT_PLAYERS);
   });
 
-  const [match, setMatch] = useState<Match | null>(() => {
-    return safeStorageGet<Match | null>('cricvault_active_match', null);
-  });
+  const [match, setMatch] = useState<Match | null>(null);
+  const [matchStorageReady, setMatchStorageReady] = useState<boolean>(false);
+  const activeMatchWriteSeqRef = useRef<number>(0);
+  const hasSeededCloudRef = useRef<boolean>(false);
 
   const [history, setHistory] = useState<MatchHistoryEntry[]>(() => {
     return safeStorageGet<MatchHistoryEntry[]>('cricvault_history', []);
@@ -217,8 +224,116 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  // 0. Asynchronous active-match restore and legacy localStorage migration
+  useEffect(() => {
+    let isMounted = true;
+    const isDev = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+
+    const restoreActiveMatch = async () => {
+      const startTime = isDev ? performance.now() : 0;
+      let restoredMatch: Match | null = null;
+
+      try {
+        const idbMatch = await loadActiveMatch<Match>();
+        if (!isMounted) return;
+
+        if (idbMatch) {
+          restoredMatch = idbMatch;
+          // IndexedDB record is authoritative; remove any leftover legacy key
+          try {
+            if (localStorage.getItem(ACTIVE_MATCH_LEGACY_KEY) !== null) {
+              localStorage.removeItem(ACTIVE_MATCH_LEGACY_KEY);
+            }
+          } catch (cleanupErr) {
+            console.warn('Could not clean up legacy active match key:', cleanupErr);
+          }
+        } else {
+          // IndexedDB is empty; check legacy localStorage key for safe migration
+          let rawLegacy: string | null = null;
+          try {
+            rawLegacy = localStorage.getItem(ACTIVE_MATCH_LEGACY_KEY);
+          } catch (readErr) {
+            console.warn('Could not read legacy active match from localStorage:', readErr);
+          }
+
+          if (rawLegacy) {
+            let parsedLegacy: Match | null = null;
+            try {
+              const parsed = JSON.parse(rawLegacy);
+              if (parsed && typeof parsed === 'object') {
+                parsedLegacy = parsed as Match;
+              }
+            } catch (parseErr) {
+              console.error('Failed to parse legacy active match from localStorage:', parseErr);
+            }
+
+            if (parsedLegacy) {
+              restoredMatch = parsedLegacy;
+              try {
+                await saveActiveMatch(parsedLegacy);
+                if (!isMounted) return;
+                // Remove old localStorage key only after IndexedDB write succeeds
+                try {
+                  localStorage.removeItem(ACTIVE_MATCH_LEGACY_KEY);
+                } catch (removeErr) {
+                  console.warn('Could not remove migrated legacy active match key:', removeErr);
+                }
+              } catch (migrateErr) {
+                console.error(
+                  'Failed to migrate active match to IndexedDB; preserving legacy localStorage data:',
+                  migrateErr
+                );
+              }
+            }
+          }
+        }
+      } catch (loadErr) {
+        console.error('Failed to load active match from IndexedDB:', loadErr);
+
+        // Preserve and recover existing localStorage data if IndexedDB is unavailable or fails
+        try {
+          const rawLegacy = localStorage.getItem(ACTIVE_MATCH_LEGACY_KEY);
+          if (rawLegacy) {
+            const parsed = JSON.parse(rawLegacy);
+            if (parsed && typeof parsed === 'object') {
+              restoredMatch = parsed as Match;
+            }
+          }
+        } catch (fallbackErr) {
+          console.error('Failed to recover legacy active match from localStorage:', fallbackErr);
+        }
+      } finally {
+        if (isMounted) {
+          if (restoredMatch) {
+            setMatch(restoredMatch);
+          }
+          setMatchStorageReady(true);
+
+          if (isDev) {
+            const durationMs = (performance.now() - startTime).toFixed(2);
+            const deliveriesCount =
+              (restoredMatch?.inn1?.allDeliveries?.length || 0) +
+              (restoredMatch?.inn2?.allDeliveries?.length || 0);
+            console.debug(
+              `[ActiveMatchStorage] Restored active match (${restoredMatch ? `${deliveriesCount} deliveries` : 'empty'}) in ${durationMs}ms`
+            );
+          }
+        }
+      }
+    };
+
+    restoreActiveMatch();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
   // 2. Real-time Live Match Stream for spectators
   useEffect(() => {
+    if (!matchStorageReady) return;
+    if (user.role !== 'viewer') return;
+
     const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const paramMatchId = params?.get('matchId') || '';
 
@@ -236,7 +351,7 @@ export default function App() {
       : subscribeToActiveLiveMatch(handleRemoteMatch);
 
     return () => unsub();
-  }, [user.role]);
+  }, [user.role, matchStorageReady]);
 
   // 3. Cloud Match Archives & History (Always fetches and listens regardless of login)
   useEffect(() => {
@@ -268,19 +383,90 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // 5. Seed and sync initial data (Active Live Match & History only) to Cloud Firestore & RTDB
+  // 4b. Cloud Master Squad Players Roster (persisted across sessions and devices for future matches)
   useEffect(() => {
-    seedAndSyncAllData(match, history);
+    let isMounted = true;
+
+    fetchSquadPlayersFromCloud()
+      .then((cloudPlayers) => {
+        if (!isMounted) return;
+        if (cloudPlayers && cloudPlayers.length > 0) {
+          setPlayers(cloudPlayers);
+          try {
+            localStorage.setItem('cricvault_players', JSON.stringify(cloudPlayers));
+          } catch (_) {}
+        } else {
+          const localPlayers = safeStorageGet<string[]>('cricvault_players', DEFAULT_PLAYERS);
+          void saveSquadPlayersToCloud(localPlayers);
+        }
+      })
+      .catch(err => console.warn('Auto fetch cloud squad notice:', err));
+
+    const unsub = subscribeToSquadPlayers((remotePlayers) => {
+      if (!isMounted) return;
+      setPlayers(remotePlayers);
+      try {
+        localStorage.setItem('cricvault_players', JSON.stringify(remotePlayers));
+      } catch (_) {}
+    });
+
+    return () => {
+      isMounted = false;
+      unsub();
+    };
   }, []);
+
+  const persistPlayersList = (nextPlayers: string[]) => {
+    try {
+      localStorage.setItem('cricvault_players', JSON.stringify(nextPlayers));
+    } catch (e) {
+      console.warn('Could not save players to localStorage:', e);
+    }
+    void saveSquadPlayersToCloud(nextPlayers);
+  };
+
+  const handleAddPlayerToSquad = (name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    setPlayers(prev => {
+      if (prev.some(p => p.trim().toLowerCase() === clean.toLowerCase())) {
+        return prev;
+      }
+      const next = [...prev, clean];
+      persistPlayersList(next);
+      return next;
+    });
+  };
+
+  const handleRemovePlayerFromSquad = (name: string) => {
+    setPlayers(prev => {
+      const next = prev.filter(p => p !== name);
+      persistPlayersList(next);
+      return next;
+    });
+  };
+
+  const handleResetDefaultSquad = () => {
+    const next = [...DEFAULT_PLAYERS];
+    setPlayers(next);
+    persistPlayersList(next);
+  };
+
+  // 5. Seed and sync initial data (Active Live Match & History only) after local restoration completes
+  useEffect(() => {
+    if (!matchStorageReady || hasSeededCloudRef.current) return;
+    hasSeededCloudRef.current = true;
+    seedAndSyncAllData(isScorer ? match : null, history);
+  }, [matchStorageReady, match, history, isScorer]);
 
   // 6. Push Live Match state to Firestore & Realtime DB in real-time when Scorer scores
   useEffect(() => {
-    if (isScorer && match) {
+    if (matchStorageReady && isScorer && match) {
       syncLiveMatchToCloud(match);
     }
-  }, [match, isScorer]);
+  }, [match, isScorer, matchStorageReady]);
 
-  // Save to localStorage on state modifications with a light debounce
+  // Save smaller application data items to localStorage with a 250ms debounce
   useEffect(() => {
     const timer = setTimeout(() => {
       try {
@@ -288,18 +474,75 @@ export default function App() {
         localStorage.setItem('cricvault_players', JSON.stringify(players));
         localStorage.setItem('cricvault_history', JSON.stringify(history.slice(0, 30)));
         localStorage.setItem('cricvault_tournaments', JSON.stringify(tournaments));
-        if (match) {
-          localStorage.setItem('cricvault_active_match', JSON.stringify(match));
-        } else {
-          localStorage.removeItem('cricvault_active_match');
-        }
       } catch (e) {
         console.warn('Storage sync notice:', e);
       }
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [user, players, match, history, tournaments]);
+  }, [user, players, history, tournaments]);
+
+  // Save active match asynchronously to IndexedDB with 150ms debounce
+  useEffect(() => {
+    if (!matchStorageReady) return;
+
+    const isDev = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+    const writeSeq = ++activeMatchWriteSeqRef.current;
+    const matchSnapshot = match;
+
+    const timer = setTimeout(() => {
+      const persist = async () => {
+        const startTime = isDev ? performance.now() : 0;
+        try {
+          if (matchSnapshot) {
+            await saveActiveMatch(matchSnapshot);
+          } else {
+            await removeActiveMatch();
+          }
+
+          if (writeSeq === activeMatchWriteSeqRef.current) {
+            // Remove any fallback legacy key once IndexedDB persistence succeeds
+            try {
+              if (localStorage.getItem(ACTIVE_MATCH_LEGACY_KEY) !== null) {
+                localStorage.removeItem(ACTIVE_MATCH_LEGACY_KEY);
+              }
+            } catch (_) {}
+
+            if (isDev) {
+              const durationMs = (performance.now() - startTime).toFixed(2);
+              const deliveriesCount =
+                (matchSnapshot?.inn1?.allDeliveries?.length || 0) +
+                (matchSnapshot?.inn2?.allDeliveries?.length || 0);
+              console.debug(
+                `[ActiveMatchStorage] ${matchSnapshot ? `Saved (${deliveriesCount} deliveries)` : 'Removed'} in ${durationMs}ms`
+              );
+            }
+          }
+        } catch (err) {
+          if (writeSeq !== activeMatchWriteSeqRef.current) {
+            return;
+          }
+          console.error('Failed to persist active match to IndexedDB:', err);
+          // Preserve recoverable state in localStorage fallback if IndexedDB fails
+          try {
+            if (matchSnapshot) {
+              localStorage.setItem(ACTIVE_MATCH_LEGACY_KEY, JSON.stringify(matchSnapshot));
+            } else {
+              localStorage.removeItem(ACTIVE_MATCH_LEGACY_KEY);
+            }
+          } catch (fallbackErr) {
+            console.error('Fallback active match persistence to localStorage failed:', fallbackErr);
+          }
+        }
+      };
+
+      void persist();
+    }, 150);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [match, matchStorageReady]);
 
   // Voice recognition scoring handler
   const handleToggleVoice = () => {
@@ -972,21 +1215,21 @@ export default function App() {
 
   const handleConfirmAddPlayerMidMatch = (playerName: string, team: 'A' | 'B' | 'both') => {
     if (!match) return;
+    const cleanName = playerName.trim();
+    if (!cleanName) return;
 
-    // Add to players pool
-    if (!players.includes(playerName)) {
-      setPlayers(prev => [...prev, playerName]);
-    }
+    // Add to master players pool and persist immediately for future matches
+    handleAddPlayerToSquad(cleanName);
 
     // Add to Team A or B
     if (team === 'A' || team === 'both') {
-      if (!match.teamA.players.includes(playerName)) {
-        match.teamA.players.push(playerName);
+      if (!match.teamA.players.includes(cleanName)) {
+        match.teamA.players.push(cleanName);
       }
     }
     if (team === 'B' || team === 'both') {
-      if (!match.teamB.players.includes(playerName)) {
-        match.teamB.players.push(playerName);
+      if (!match.teamB.players.includes(cleanName)) {
+        match.teamB.players.push(cleanName);
       }
     }
 
@@ -998,9 +1241,9 @@ export default function App() {
                             (match.innings === 2 && match.battingFirst === 'A' && (team === 'B' || team === 'both')) ||
                             (match.innings === 2 && match.battingFirst === 'B' && (team === 'A' || team === 'both'));
 
-      if (isBattingTeam && !inn.batting.some(b => b.name === playerName)) {
+      if (isBattingTeam && !inn.batting.some(b => b.name === cleanName)) {
         inn.batting.push({
-          name: playerName,
+          name: cleanName,
           runs: 0,
           balls: 0,
           fours: 0,
@@ -1017,9 +1260,9 @@ export default function App() {
                             (match.innings === 2 && match.battingFirst === 'A' && (team === 'A' || team === 'both')) ||
                             (match.innings === 2 && match.battingFirst === 'B' && (team === 'B' || team === 'both'));
 
-      if (isBowlingTeam && !inn.bowling.some(b => b.name === playerName)) {
+      if (isBowlingTeam && !inn.bowling.some(b => b.name === cleanName)) {
         inn.bowling.push({
-          name: playerName,
+          name: cleanName,
           totalBalls: 0,
           ballsThisOver: 0,
           runs: 0,
@@ -1507,6 +1750,16 @@ export default function App() {
     setIsStartInningsModalOpen(true);
   };
 
+  if (!matchStorageReady) {
+    return (
+      <div className="min-h-screen bg-[#06130e] text-[#f0fdf4] flex items-center justify-center font-sans">
+        <div className="text-sm font-semibold tracking-wide text-emerald-200/90">
+          Loading match...
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#06130e] text-[#f0fdf4] flex flex-col font-sans">
       {/* Top Sticky Navbar */}
@@ -1566,6 +1819,7 @@ export default function App() {
           <SetupScreen
             players={players}
             previousMatch={match || (history.length > 0 ? history[0].full : null)}
+            onAddPlayerToSquad={handleAddPlayerToSquad}
             onStartMatch={handleStartMatch}
           />
         )}
@@ -1616,17 +1870,9 @@ export default function App() {
         {activeScreen === 'squad' && (
           <SquadScreen
             players={players}
-            onAddPlayer={(name) => {
-              const next = [...players, name];
-              setPlayers(next);
-            }}
-            onRemovePlayer={(name) => {
-              const next = players.filter(p => p !== name);
-              setPlayers(next);
-            }}
-            onResetDefaultSquad={() => {
-              setPlayers([...DEFAULT_PLAYERS]);
-            }}
+            onAddPlayer={handleAddPlayerToSquad}
+            onRemovePlayer={handleRemovePlayerFromSquad}
+            onResetDefaultSquad={handleResetDefaultSquad}
           />
         )}
 

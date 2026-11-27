@@ -693,3 +693,90 @@ export const seedAndSyncAllData = async (
     console.warn('Initial cloud seed warning:', e);
   }
 };
+
+/* ============================================================
+   CLOUD SQUAD PLAYERS ROSTER
+   ============================================================ */
+
+const SQUAD_DOC_ID = 'master_squad';
+
+/**
+ * Persists the master squad players roster to Cloud Firestore and Realtime Database
+ */
+export const saveSquadPlayersToCloud = async (playersList: string[]): Promise<void> => {
+  try {
+    const cleanList = Array.from(
+      new Set(playersList.map(p => p.trim()).filter(Boolean))
+    );
+    const payload = {
+      id: SQUAD_DOC_ID,
+      players: cleanList,
+      updatedAt: Date.now()
+    };
+
+    await Promise.allSettled([
+      setDoc(doc(db, 'squad_players', SQUAD_DOC_ID), payload, { merge: true }),
+      safeRtdbSet(`squad_players/${SQUAD_DOC_ID}`, payload)
+    ]);
+  } catch (err) {
+    console.error('Failed to save squad players to cloud:', err);
+  }
+};
+
+/**
+ * Fetches the master squad players roster from Firestore (with RTDB fallback)
+ */
+export const fetchSquadPlayersFromCloud = async (): Promise<string[] | null> => {
+  try {
+    const snap = await getDoc(doc(db, 'squad_players', SQUAD_DOC_ID));
+    if (snap.exists()) {
+      const data = snap.data();
+      if (data && Array.isArray(data.players) && data.players.length > 0) {
+        return data.players.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0);
+      }
+    }
+  } catch (err) {
+    console.warn('Fetch squad players from Firestore notice:', err);
+  }
+
+  if (rtdb) {
+    try {
+      const snap = await rtdbGet(rtdbRef(rtdb, `squad_players/${SQUAD_DOC_ID}`));
+      if (snap.exists()) {
+        const data = snap.val();
+        if (data && Array.isArray(data.players) && data.players.length > 0) {
+          return data.players.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0);
+        }
+      }
+    } catch (err) {
+      console.warn('Fetch squad players from RTDB notice:', err);
+    }
+  }
+
+  return null;
+};
+
+/**
+ * Real-time listener for the master squad players roster
+ */
+export const subscribeToSquadPlayers = (
+  onUpdate: (players: string[]) => void
+): Unsubscribe => {
+  const squadRef = doc(db, 'squad_players', SQUAD_DOC_ID);
+  return onSnapshot(squadRef, (docSnap) => {
+    if (docSnap.exists()) {
+      const data = docSnap.data();
+      if (data && Array.isArray(data.players) && data.players.length > 0) {
+        const clean = data.players.filter(
+          (p: unknown): p is string => typeof p === 'string' && p.trim().length > 0
+        );
+        if (clean.length > 0) {
+          onUpdate(clean);
+        }
+      }
+    }
+  }, (error) => {
+    console.warn('Real-time squad players subscription error:', error);
+  });
+};
+
